@@ -1,0 +1,266 @@
+import os
+import cv2
+import numpy as np
+from sklearn import svm
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score, classification_report
+from sklearn.preprocessing import StandardScaler, LabelEncoder
+from skimage.feature import hog
+from sklearn.decomposition import PCA
+import matplotlib.pyplot as plt
+from tqdm import tqdm
+import tensorflow as tf
+from tensorflow.keras import layers, models
+from tensorflow.keras.utils import to_categorical
+
+# Constants
+DATA_DIR = 'data/leapGestRecog'  # Path to extracted dataset
+IMG_SIZE = (64, 64)             # Resize images to this size
+TEST_SIZE = 0.2                 # Percentage of data for testing
+RANDOM_STATE = 42               # For reproducibility
+BATCH_SIZE = 32                 # For CNN training
+EPOCHS = 10                     # Number of training epochs
+
+def load_dataset():
+    """
+    Load hand gesture images from the dataset directory
+    Returns:
+        images: List of images
+        labels: List of corresponding labels
+    """
+    images = []
+    labels = []
+    class_names = []
+
+    print("Loading dataset...")
+
+    # Iterate through each class folder
+    for root, dirs, files in os.walk(DATA_DIR):
+        for dir_name in dirs:
+            if dir_name.startswith('0'):  # Class folders start with 0
+                class_path = os.path.join(root, dir_name)
+                class_name = dir_name.split('_')[-1]
+                class_names.append(class_name)
+
+                # Load images in this class
+                for filename in tqdm(os.listdir(class_path), desc=f'Loading {class_name}'):
+                    if filename.endswith(".png"):
+                        img_path = os.path.join(class_path, filename)
+                        img = cv2.imread(img_path, cv2.IMREAD_GRAYSCALE)
+                        if img is not None:
+                            img = cv2.resize(img, IMG_SIZE)
+                            images.append(img)
+                            labels.append(class_name)
+
+    # Encode labels to numerical values
+    le = LabelEncoder()
+    labels_encoded = le.fit_transform(labels)
+
+    return np.array(images), labels_encoded, class_names, le
+
+def extract_features(images):
+    """
+    Extract HOG features from images
+    Args:
+        images: List/Numpy array of images
+    Returns:
+        features: Extracted features
+    """
+    features = []
+    print("\nExtracting HOG features...")
+
+    for img in tqdm(images):
+        # Extract HOG features
+        fd = hog(img, orientations=8, pixels_per_cell=(16, 16),
+                 cells_per_block=(1, 1), visualize=False)
+        features.append(fd)
+
+    return np.array(features)
+
+def train_svm(X_train, y_train):
+    """
+    Train SVM classifier
+    Args:
+        X_train: Training features
+        y_train: Training labels
+    Returns:
+        clf: Trained SVM classifier
+        scaler: Fitted StandardScaler
+        pca: Fitted PCA
+    """
+    # Feature scaling
+    scaler = StandardScaler()
+    X_train_scaled = scaler.fit_transform(X_train)
+
+    # Dimensionality reduction with PCA
+    pca = PCA(n_components=0.95)  # Keep 95% of variance
+    X_train_pca = pca.fit_transform(X_train_scaled)
+
+    print("\nTraining SVM classifier...")
+    clf = svm.SVC(kernel='rbf', C=10, gamma=0.001, random_state=RANDOM_STATE)
+    clf.fit(X_train_pca, y_train)
+
+    return clf, scaler, pca
+
+def build_cnn(input_shape, num_classes):
+    """
+    Build a CNN model for gesture recognition
+    Args:
+        input_shape: Shape of input images
+        num_classes: Number of gesture classes
+    Returns:
+        model: Compiled CNN model
+    """
+    model = models.Sequential([
+        layers.Conv2D(32, (3, 3), activation='relu', input_shape=input_shape),
+        layers.MaxPooling2D((2, 2)),
+        layers.Conv2D(64, (3, 3), activation='relu'),
+        layers.MaxPooling2D((2, 2)),
+        layers.Conv2D(64, (3, 3), activation='relu'),
+        layers.Flatten(),
+        layers.Dense(64, activation='relu'),
+        layers.Dense(num_classes, activation='softmax')
+    ])
+
+    model.compile(optimizer='adam',
+                  loss='sparse_categorical_crossentropy',
+                  metrics=['accuracy'])
+
+    return model
+
+def evaluate_model(clf, scaler, pca, X_test, y_test, model_type='svm'):
+    """
+    Evaluate the trained model on test data
+    Args:
+        clf: Trained classifier
+        scaler: Fitted StandardScaler
+        pca: Fitted PCA
+        X_test: Test features
+        y_test: Test labels
+        model_type: 'svm' or 'cnn'
+    """
+    if model_type == 'svm':
+        # Preprocess test data
+        X_test_scaled = scaler.transform(X_test)
+        X_test_pca = pca.transform(X_test_scaled)
+
+        # Predictions
+        y_pred = clf.predict(X_test_pca)
+
+        # Evaluation
+        accuracy = accuracy_score(y_test, y_pred)
+        print("\nSVM Model Evaluation:")
+        print(f"Accuracy: {accuracy:.2f}")
+        print("\nClassification Report:")
+        print(classification_report(y_test, y_pred))
+
+    elif model_type == 'cnn':
+        # Evaluate CNN model
+        test_loss, test_acc = clf.evaluate(X_test, y_test, verbose=0)
+        print("\nCNN Model Evaluation:")
+        print(f"Test accuracy: {test_acc:.4f}")
+        print(f"Test loss: {test_loss:.4f}")
+
+def plot_sample_images(images, labels, class_names, num_samples=5):
+    """
+    Plot sample images from each class
+    """
+    unique_labels = np.unique(labels)
+    plt.figure(figsize=(15, 8))
+
+    for i, label in enumerate(unique_labels):
+        # Get indices of images with this label
+        idx = np.where(labels == label)[0]
+        # Randomly select sample images
+        sample_idx = np.random.choice(idx, num_samples, replace=False)
+
+        for j, img_idx in enumerate(sample_idx):
+            plt_idx = i * num_samples + j + 1
+            plt.subplot(len(unique_labels), num_samples, plt_idx)
+            plt.imshow(images[img_idx], cmap='gray')
+            plt.title(class_names[label] if j == 2 else "")
+            plt.axis('off')
+
+    plt.tight_layout()
+    plt.show()
+
+def main():
+    # Step 1: Load dataset
+    images, labels, class_names, label_encoder = load_dataset()
+
+    # Plot sample images
+    plot_sample_images(images, labels, class_names)
+
+    # Convert images to proper format
+    images = np.expand_dims(images, axis=-1)  # Add channel dimension
+
+    # Step 2: Split into train and test sets
+    X_train, X_test, y_train, y_test = train_test_split(
+        images, labels, test_size=TEST_SIZE, random_state=RANDOM_STATE, stratify=labels
+    )
+
+    print(f"\nDataset Info:")
+    print(f"Total images: {len(images)}")
+    print(f"Training set: {len(X_train)} images")
+    print(f"Test set: {len(X_test)} images")
+    print(f"Number of classes: {len(class_names)}")
+    print(f"Class names: {class_names}")
+
+    # Option 1: SVM with HOG features
+    print("\n" + "="*50)
+    print("Training SVM with HOG features")
+    print("="*50)
+
+    # Extract HOG features
+    X_train_hog = extract_features(np.squeeze(X_train))  # Remove channel dim for HOG
+    X_test_hog = extract_features(np.squeeze(X_test))
+
+    # Train SVM
+    svm_clf, scaler, pca = train_svm(X_train_hog, y_train)
+
+    # Evaluate SVM
+    evaluate_model(svm_clf, scaler, pca, X_test_hog, y_test, model_type='svm')
+
+    # Option 2: CNN approach
+    print("\n" + "="*50)
+    print("Training CNN model")
+    print("="*50)
+
+    # Normalize pixel values
+    X_train_cnn = X_train.astype('float32') / 255.0
+    X_test_cnn = X_test.astype('float32') / 255.0
+
+    # Build and train CNN
+    cnn_model = build_cnn((IMG_SIZE[0], IMG_SIZE[1], 1), len(class_names))
+    history = cnn_model.fit(X_train_cnn, y_train,
+                           epochs=EPOCHS,
+                           batch_size=BATCH_SIZE,
+                           validation_split=0.1,
+                           verbose=1)
+
+    # Evaluate CNN
+    evaluate_model(cnn_model, None, None, X_test_cnn, y_test, model_type='cnn')
+
+    # Plot training history
+    plt.figure(figsize=(12, 4))
+    plt.subplot(1, 2, 1)
+    plt.plot(history.history['accuracy'], label='Training Accuracy')
+    plt.plot(history.history['val_accuracy'], label='Validation Accuracy')
+    plt.title('Training and Validation Accuracy')
+    plt.xlabel('Epoch')
+    plt.ylabel('Accuracy')
+    plt.legend()
+
+    plt.subplot(1, 2, 2)
+    plt.plot(history.history['loss'], label='Training Loss')
+    plt.plot(history.history['val_loss'], label='Validation Loss')
+    plt.title('Training and Validation Loss')
+    plt.xlabel('Epoch')
+    plt.ylabel('Loss')
+    plt.legend()
+
+    plt.tight_layout()
+    plt.show()
+
+if _name_ == "_main_":
+    main()
